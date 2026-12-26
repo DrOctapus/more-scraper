@@ -1,6 +1,7 @@
 const fs = require('fs')
+const path = require('path')
 const nodeFetch = require('node-fetch')
-const fetchCookieModule = require("fetch-cookie")
+const fetchCookieModule = require('fetch-cookie')
 require('events').EventEmitter.defaultMaxListeners = 50
 
 const makeFetchCookie = fetchCookieModule.default || fetchCookieModule
@@ -10,434 +11,627 @@ const fetchWithCookies = makeFetchCookie(nodeFetch)
 const HOURS = 6
 const CACHE_MAX_AGE = 1000 * 60 * 60 * HOURS // ms
 
-const JSON_DIR = './json/'
-const IN_DIR = './links.txt'
+const IN_FILE = './links.txt'
 const OUTPUT_HTML = './report.html'
+const DATA_DIR = './data/'
+const CACHE_DIR = DATA_DIR + 'cache/'
+const HISTORY_FILE = DATA_DIR + 'history.json'
+const HISTORY_MAX_SNAPSHOTS = 80
+const TREND_WINDOW_DAYS = 7
 
-// Headers to mimic a browser
+const FORCE = process.argv.includes('--force') // ignore the cache
+
 const HEADERS = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7',
-    'Accept-Language': 'en-US,en;q=0.9,el;q=0.8',
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'Accept-Language': 'el,en-US;q=0.8,en;q=0.7',
     'Cache-Control': 'max-age=0',
-    'Connection': 'keep-alive',
     'Upgrade-Insecure-Requests': '1'
 }
 
-// --- HTML TEMPLATE
-const HTML_TEMPLATE_START = `<!DOCTYPE html>
+// --- GENERIC HELPERS ---
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+function readJson(file, fallback) {
+    try { return JSON.parse(fs.readFileSync(file, 'utf-8')) } catch (e) { return fallback }
+}
+
+// windows-1253 fallback for runtimes without full ICU
+function decodeGreek(buf) {
+    let out = ''
+    for (const b of buf) {
+        if (b < 0x80) out += String.fromCharCode(b)
+        else if (b === 0xA1) out += '\u0385'
+        else if (b === 0xA2) out += '\u0386'
+        else if (b >= 0xB8 && b <= 0xFE && b !== 0xBB && b !== 0xBD) out += String.fromCharCode(b + 0x2D0)
+        else out += String.fromCharCode(b)
+    }
+    return out
+}
+
+function decodeBody(buf, contentType) {
+    const head = buf.slice(0, 4096).toString('latin1')
+    const m = (contentType || '').match(/charset=([\w-]+)/i) || head.match(/charset=["']?([\w-]+)/i)
+    const charset = (m ? m[1] : 'utf-8').toLowerCase()
+    if (charset === 'utf-8' || charset === 'utf8') return buf.toString('utf-8')
+    try { return new TextDecoder(charset).decode(buf) } catch (e) { return decodeGreek(buf) }
+}
+
+async function fetchPage(url) {
+    let lastErr
+    for (let attempt = 0; attempt < 2; attempt++) {
+        if (attempt > 0) await sleep(4000)
+        try {
+            const res = await fetchWithCookies(url, { headers: HEADERS, redirect: 'follow', timeout: 30000 })
+            if (/queue-it\.net/i.test(res.url)) throw new Error('Site waiting room (queue) is active, try again later')
+            if (!res.ok) throw new Error(`HTTP ${res.status}`)
+            return decodeBody(await res.buffer(), res.headers.get('content-type'))
+        } catch (e) { lastErr = e }
+    }
+    throw lastErr
+}
+
+// Returns the balanced {...} / [...] block starting at or after `from`
+function sliceBalanced(str, from) {
+    let i = from
+    while (i < str.length && str[i] !== '{' && str[i] !== '[') i++
+    const start = i
+    let depth = 0, inStr = false, quote = ''
+    for (; i < str.length; i++) {
+        const c = str[i]
+        if (inStr) {
+            if (c === '\\') i++
+            else if (c === quote) inStr = false
+        } else if (c === '"' || c === "'") { inStr = true; quote = c }
+        else if (c === '{' || c === '[') depth++
+        else if (c === '}' || c === ']') { depth--; if (depth === 0) return str.slice(start, i + 1) }
+    }
+    return null
+}
+
+const ENTITIES = { nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", euro: '€', ndash: '–', mdash: '—' }
+function htmlToText(html) {
+    return (html || '')
+        .replace(/<br\s*\/?>|<\/p>|<\/div>|<\/li>/gi, '\n')
+        .replace(/<[^>]+>/g, '')
+        .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(+n))
+        .replace(/&(\w+);/g, (m, n) => ENTITIES[n] !== undefined ? ENTITIES[n] : m)
+        .split('\n').map(l => l.replace(/\s+/g, ' ').trim()).filter(Boolean).join('\n')
+}
+
+function median(nums) {
+    const s = [...nums].sort((a, b) => a - b)
+    return s.length ? s[Math.floor(s.length / 2)] : null
+}
+
+function priceRange(prices) {
+    const p = prices.filter(n => Number.isFinite(n) && n > 0)
+    if (!p.length) return ''
+    const lo = Math.min(...p), hi = Math.max(...p)
+    return lo === hi ? `${lo}€` : `${lo}€ – ${hi}€`
+}
+
+// --- SITE PARSERS ---
+// Every parser returns: { title, venue, priceRange, priceLists, priceText, perfs }
+// perf: { id, dt: 'YYYY-MM-DDTHH:MM', status: 'available'|'soldout'|'inactive', free, total, pct, note }
+
+function parseMore(html) {
+    const m = html.match(/(?:bookingPanel\.init|scheduleDisplay\.initCalendar)\s*\(/)
+    if (!m) throw new Error('No schedule data found in page')
+    const raw = sliceBalanced(html, m.index + m[0].length)
+    if (!raw) throw new Error('Schedule data is malformed')
+    const json = JSON.parse(raw)
+
+    const events = json.events || []
+    const venues = {}
+    for (const v of json.venues || []) venues[v.id] = v['venue-name']
+
+    // more.com gives free seats + free %, so the hall capacity is derived per venue
+    const derived = {}
+    for (const e of events) {
+        const pct = e['availability-percentage'], free = e.availability
+        if (pct >= 20 && free > 0) (derived[e.venueId] = derived[e.venueId] || []).push(Math.round(free * 100 / pct))
+    }
+    const capacity = {}
+    for (const id in derived) capacity[id] = median(derived[id])
+
+    const perfs = events.map(e => {
+        const total = capacity[e.venueId] || (e['availability-percentage'] > 0 ? Math.round(e.availability * 100 / e['availability-percentage']) : null)
+        const perf = {
+            id: String(e.eventId),
+            dt: (e['event-date'] || '').slice(0, 16),
+            status: e.isSoldout ? 'soldout' : (e.isBookingActive ? 'available' : 'inactive'),
+            free: null, total, pct: null,
+            note: htmlToText(e.inactiveBookingMsg || '')
+        }
+        if (perf.status === 'available') {
+            perf.free = e.availability
+            perf.pct = e['availability-percentage']
+            if (perf.free === 0 && perf.pct === 0 && e['show-availability']) perf.status = 'soldout'
+        }
+        if (perf.status === 'soldout') { perf.free = 0; perf.pct = 0 }
+        return perf
+    })
+
+    const priceLists = (json.pricelists || []).map((list, i) => ({
+        name: list.name || '',
+        items: (list.discounts || []).map(d => ({ label: d['discount-name'], price: d.price }))
+    })).filter(l => l.items.length)
+
+    // The per-event "prices" string is the range the site itself shows (excludes group tickets etc.)
+    const shown = []
+    for (const e of events) for (const x of (e.prices || '').match(/[\d.,]+(?=€)/g) || []) shown.push(parseFloat(x.replace(',', '.')))
+    const all = priceLists.flatMap(l => l.items.map(i => i.price))
+
+    const venueNames = [...new Set(events.map(e => venues[e.venueId]).filter(Boolean))]
+    return {
+        title: (json.plays && json.plays[0] && json.plays[0]['play-title'] || '').trim(),
+        venue: venueNames.join(' / '),
+        priceRange: priceRange(shown.length ? shown : all),
+        priceLists, priceText: '',
+        perfs
+    }
+}
+
+function parseTicketServices(html) {
+    const attr = (tag, name) => (tag.match(new RegExp("(?:^|\\s)" + name + "='([^']*)'")) || [])[1]
+    const inner = (block, cls) => {
+        const m = block.match(new RegExp("<span class='" + cls + "'>([\\s\\S]*?)</span>"))
+        return m ? htmlToText(m[1]).replace(/\n/g, ' ') : ''
+    }
+
+    let avshows = {}
+    const av = html.match(/var\s+avshows\s*=\s*/)
+    if (av) {
+        const raw = sliceBalanced(html, av.index + av[0].length)
+        try { avshows = JSON.parse(raw) || {} } catch (e) { avshows = {} }
+    }
+
+    const title = htmlToText((html.match(/<h1>\s*<a[^>]*class='eventurl'[^>]*>([\s\S]*?)<\/a>/) || html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/) || [])[1] || '').replace(/\n/g, ' ')
+    const venue = inner(html, 'venuetitle')
+
+    const perfs = []
+    const seen = new Set()
+    const liRe = /<li\b([^>]*\sdata-showid='\d+'[^>]*)>([\s\S]*?)<\/li>/g
+    let m
+    while ((m = liRe.exec(html))) {
+        const tag = m[1], body = m[2]
+        const id = attr(tag, 'data-showid'), date = attr(tag, 'data-date'), time = attr(tag, 'data-time') || '00:00'
+        if (!id || !date || seen.has(id)) continue
+        seen.add(id)
+
+        const cls = ' ' + (attr(tag, 'class') || '') + ' '
+        const avails = avshows[id] && avshows[id].avails
+        let total = avails ? Number(avails.total) : null
+        let free = avails ? Number(avails.free) : null
+        if (!Number.isFinite(total) || total <= 0) total = null
+        if (!Number.isFinite(free)) free = null
+        if (free === null) {
+            const left = body.match(/απομένουν:\s*(\d+)/)
+            if (left) free = Number(left[1])
+        }
+
+        let status
+        if (cls.includes(' soldout ')) status = 'soldout'
+        else if (/class='buy'/.test(body)) status = free === 0 ? 'soldout' : 'available'
+        else status = 'inactive'
+
+        const custom = inner(body, 'customtitle')
+        const expired = status === 'inactive' ? inner(body, 'expired') : ''
+        const perf = { id, dt: `${date}T${time}`, status, free: null, total, pct: null, note: [custom !== title ? custom : '', expired].filter(Boolean).join(' · ') }
+        if (status === 'available') {
+            perf.free = free
+            if (free !== null && total) perf.pct = Math.round(free * 100 / total)
+            else {
+                const rate = body.match(/avrate:\s*([\d.]+)/)
+                if (rate) perf.pct = Math.round(parseFloat(rate[1]))
+            }
+        } else if (status === 'soldout') { perf.free = 0; perf.pct = 0 }
+        perfs.push(perf)
+    }
+    if (!perfs.length && !title) throw new Error('No performances found in page')
+
+    // Prices only exist as free text in the event description
+    let priceText = ''
+    const pm = html.match(/<p\b[^>]*>(?:(?!<\/p>)[\s\S])*?ΤΙΜ[ΕΈ]Σ(?:(?!<\/p>)[\s\S])*?<\/p>(\s*<p\b[^>]*>(?:(?!<\/p>)[\s\S])*?€(?:(?!<\/p>)[\s\S])*?<\/p>)*/i)
+    if (pm) priceText = htmlToText(pm[0])
+    const nums = (priceText.match(/\d+(?:[.,]\d+)?\s*(?=€)/g) || []).map(x => parseFloat(x.replace(',', '.')))
+
+    return { title, venue, priceRange: priceRange(nums), priceLists: [], priceText, perfs }
+}
+
+const SITES = [
+    { id: 'more', label: 'more.com', test: host => /(^|\.)more\.com$/.test(host), parse: parseMore },
+    { id: 'ticketservices', label: 'ticketservices.gr', test: host => /(^|\.)ticketservices\.gr$/.test(host), parse: parseTicketServices }
+]
+
+function identify(url) {
+    let u
+    try { u = new URL(url) } catch (e) { return null }
+    const site = SITES.find(s => s.test(u.hostname.toLowerCase()))
+    if (!site) return null
+    const slug = u.pathname.split('/').filter(Boolean).pop() || 'unknown'
+    return { site, slug, key: `${site.id}_${slug}`.replace(/[^\w.-]/g, '_') }
+}
+
+// --- STATS / URGENCY ---
+function localIso(date) {
+    const p = n => String(n).padStart(2, '0')
+    return `${date.getFullYear()}-${p(date.getMonth() + 1)}-${p(date.getDate())}T${p(date.getHours())}:${p(date.getMinutes())}`
+}
+
+function daysUntil(dt, now) {
+    const [y, mo, d] = dt.slice(0, 10).split('-').map(Number)
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate())
+    return Math.round((new Date(y, mo - 1, d) - today) / 86400000)
+}
+
+function computeStats(play, history, now) {
+    const nowIso = localIso(now)
+    play.perfs = play.perfs.filter(p => p.dt >= nowIso).sort((a, b) => a.dt.localeCompare(b.dt))
+    const perfs = play.perfs
+
+    const bookable = perfs.filter(p => p.status === 'available')
+    const soldOut = perfs.filter(p => p.status === 'soldout')
+    const knownTotals = perfs.map(p => p.total).filter(Boolean)
+    const fallbackTotal = median(knownTotals)
+
+    let free = 0, capacity = 0, countable = true
+    for (const p of [...bookable, ...soldOut]) {
+        const total = p.total || fallbackTotal
+        if (p.status === 'available' && p.free === null) { countable = false; continue }
+        if (!total) { if (p.status === 'available') countable = false; continue }
+        free += p.free
+        capacity += total
+    }
+
+    const s = {
+        nTotal: perfs.length, nBookable: bookable.length, nSoldOut: soldOut.length,
+        nInactive: perfs.length - bookable.length - soldOut.length,
+        free: countable || free > 0 ? free : null,
+        capacity: capacity || null,
+        soldPct: capacity ? Math.round(100 - free * 100 / capacity) : (bookable.length ? null : (soldOut.length ? 100 : null)),
+        nextBookable: bookable.length ? bookable[0].dt : null,
+        lastBookable: bookable.length ? bookable[bookable.length - 1].dt : null,
+        lastDate: perfs.length ? perfs[perfs.length - 1].dt : null,
+        daysLeft: bookable.length ? daysUntil(bookable[bookable.length - 1].dt, now) : null,
+        trend: null
+    }
+
+    // Selling speed: compare with an older snapshot of the same performances
+    const snaps = (history[play.key] || []).filter(x => x.t <= now.getTime() - 3 * 3600000)
+    if (snaps.length) {
+        const windowStart = now.getTime() - TREND_WINDOW_DAYS * 86400000
+        const base = snaps.find(x => x.t >= windowStart) || snaps[snaps.length - 1]
+        let delta = 0, matched = 0
+        for (const p of perfs) {
+            const before = base.p[p.id]
+            if (before === undefined || before === null || p.free === null) continue
+            p.delta = p.free - before
+            delta += p.delta
+            matched++
+        }
+        if (matched) s.trend = { delta, days: Math.round((now.getTime() - base.t) / 8640000) / 10 }
+    }
+
+    if (!bookable.length) {
+        s.level = soldOut.length ? 'soldout' : 'none'
+        s.reason = soldOut.length ? 'Every listed date is sold out' : 'No dates on sale'
+    } else {
+        const reasons = { now: [], soon: [] }
+        if (s.soldPct !== null && s.soldPct >= 80) reasons.now.push(`${s.soldPct}% of all seats gone`)
+        else if (s.soldPct !== null && s.soldPct >= 50) reasons.soon.push(`${s.soldPct}% of all seats gone`)
+        if (s.daysLeft <= 7) reasons.now.push(s.daysLeft <= 0 ? 'last bookable date is today' : `last bookable date in ${s.daysLeft}d`)
+        else if (s.daysLeft <= 21) reasons.soon.push(`last bookable date in ${s.daysLeft}d`)
+        if (bookable.length <= 2) reasons.now.push(bookable.length === 1 ? 'only 1 date left with seats' : 'only 2 dates left with seats')
+        s.level = reasons.now.length ? 'now' : (reasons.soon.length ? 'soon' : 'relaxed')
+        s.reason = (reasons.now.length ? reasons.now : reasons.soon).join(' · ') || (s.soldPct !== null ? `${s.soldPct}% of all seats gone` : 'Seats available')
+    }
+    play.stats = s
+    return play
+}
+
+// --- REPORT TEMPLATE ---
+const REPORT_HEAD = String.raw`<!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Theatre Scraper (Dark Mode)</title>
-    <style>
-        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background-color: #121212; color: #e0e0e0; margin: 0; padding: 20px; }
-        h1 { text-align: center; color: #ffffff; letter-spacing: 1px; }
-        .timestamp { text-align: center; font-size: 0.9em; color: #aaaaaa; margin-bottom: 20px; }
-        
-        table { width: 100%; border-collapse: separate; border-spacing: 0; background: #1e1e1e; box-shadow: 0 4px 10px rgba(0,0,0,0.5); border-radius: 8px; margin: 0px; }
-        th, td { padding: 12px 15px; text-align: left; border-bottom: 1px solid #333333; }
-        
-        th { background-color: #00796b; color: white;
-        position: sticky; 
-        top: 0; 
-        z-index: 100;
-        user-select: none; font-weight: 600; text-transform: uppercase; font-size: 0.85em; letter-spacing: 0.5px; border-bottom: 1px solid #333333; }
-
-        th:first-child { border-top-left-radius: 8px; }
-        th:last-child { border-top-right-radius: 8px; }
-        
-        th.sort { cursor: pointer; }
-        th.sort:hover { background-color: #004d40; }
-        th.sort::after { content: ' \\21F5'; opacity: 0.5; font-size: 0.8em; }
-        
-        /* Row Styling */
-        tr:nth-child(even) { background-color: #252525; }
-        
-        /* Specific Column Styles */
-        .col-name { font-size: 1.5em; }
-        .col-name a { font-weight: bold; color: #80cbc4; text-decoration: none; background-color: #121212; padding: 6px 12px; border-radius: 4px; font-size: 0.85em; display: inline-block; transition: background 0.2s; }
-        .col-name a:hover { background-color: #222222; }
-        
-        /* Availability Bar */
-        .availability-bar-bg { width: 100px; height: 6px; background-color: #444; border-radius: 3px; overflow: hidden; display: inline-block; vertical-align: middle; margin-right: 8px; }
-        .availability-bar-fill { height: 100%; background-color: #2cb31d; box-shadow: 0 0 5px rgba(4, 218, 26, 0.5); }
-        .availability-text { font-size: 0.85em; color: #bbb; font-weight: bold; }
-        
-        /* Prices - Carousel Style */
-        .price-container { min-width: 180px; position: relative; }
-        
-        .price-nav { 
-            display: flex; 
-            justify-content: space-between; 
-            align-items: center; 
-            background-color: #252525; 
-            padding: 4px 8px; 
-            border-radius: 4px; 
-            margin-bottom: 6px;
-            border: 1px solid #333;
-        }
-        
-        .nav-btn { 
-            cursor: pointer; 
-            color: #80cbc4; 
-            font-weight: bold; 
-            user-select: none;
-            padding: 0 6px;
-            font-size: 1.1em;
-            min-width: 30px;
-        }
-        .nav-btn:hover { color: #fff; background-color: #333; border-radius: 3px;}
-        .nav-title { font-size: 0.7em; font-weight: 600; text-transform: uppercase; color: #ddd; }
-        
-        /* The individual lists */
-        .price-category { animation: fadeIn 0.3s; }
-        .price-category[style*="display: none"] { display: none !important; }
-        
-        .price-row { 
-            display: flex; 
-            justify-content: space-between; 
-            font-size: 0.85em; 
-            margin-bottom: 3px; 
-            border-bottom: 1px dashed #333; 
-            padding-bottom: 2px; 
-        }
-        .price-label { color: #bbb; }
-        .price-val { color: #81c784; font-weight: bold; }
-
-        @keyframes fadeIn {
-            from { opacity: 0; }
-            to { opacity: 1; }
-        }
-
-        .error-container { margin-top: 40px; border: 1px solid #ef5350; background-color: #221214ff; border-radius: 8px; padding: 20px; }
-        .error-title { color: #ff5252; font-size: 1.2em; margin-bottom: 15px; border-bottom: 1px solid #ef5350; padding-bottom: 5px; }
-        .error-list { list-style: none; padding: 0; margin: 0; }
-        .error-item { margin-bottom: 10px; border-bottom: 1px solid #442b2d; padding-bottom: 5px; }
-        .error-link { color: #ff8a80; font-family: monospace; display: block; text-decoration: none; }
-        .error-link:hover { text-decoration: underline; }
-        .error-msg { color: #bbb; font-size: 0.85em; margin-top: 2px; font-style: italic; }
-    </style>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Theatre availability</title>
+<style>
+:root {
+    --bg: #111315; --panel: #1a1d21; --panel2: #20242a; --line: #2c3138; --text: #e6e8eb; --muted: #969ca6;
+    --accent: #5ec4b6; --red: #e5484d; --orange: #f08c3a; --yellow: #e2c044; --green: #46a758; --grey: #4a4f57; --gone: #6b2a2d;
+}
+* { box-sizing: border-box; }
+body { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 24px; font-size: 14px; line-height: 1.4; }
+header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 16px; margin-bottom: 14px; }
+h1 { font-size: 22px; margin: 0; font-weight: 650; }
+.stamp { color: var(--muted); font-size: 13px; }
+.summary { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+.chip { background: var(--panel); border: 1px solid var(--line); border-radius: 999px; padding: 4px 12px; font-size: 13px; color: var(--muted); cursor: pointer; user-select: none; }
+.chip b { color: var(--text); font-variant-numeric: tabular-nums; }
+.chip.on { border-color: var(--accent); color: var(--text); }
+.controls { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; align-items: center; }
+.controls input, .controls select { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 7px 10px; font: inherit; }
+.controls input { flex: 1 1 220px; max-width: 340px; }
+.controls label { color: var(--muted); font-size: 13px; display: flex; gap: 6px; align-items: center; }
+.wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+table { width: 100%; border-collapse: collapse; min-width: 980px; }
+th { text-align: left; font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); font-weight: 600; padding: 10px 14px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+td { padding: 12px 14px; border-bottom: 1px solid var(--line); vertical-align: top; }
+tr.play { cursor: pointer; }
+tr.play:hover { background: var(--panel2); }
+tr.play.open { background: var(--panel2); }
+tr.play.open td { border-bottom-color: transparent; }
+tbody tr:last-child td { border-bottom: 0; }
+.title { font-size: 16px; font-weight: 650; color: var(--text); text-decoration: none; }
+.title:hover { color: var(--accent); text-decoration: underline; }
+.sub { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
+.src { display: inline-block; font-size: 10.5px; letter-spacing: .04em; text-transform: uppercase; border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; margin-right: 6px; color: var(--muted); }
+.pill { display: inline-block; border-radius: 999px; padding: 2px 11px; font-weight: 650; font-size: 12.5px; white-space: nowrap; }
+.pill.now { background: var(--red); color: #fff; }
+.pill.soon { background: var(--orange); color: #1b1206; }
+.pill.relaxed { background: #234a2c; color: #a9e2b4; }
+.pill.soldout { background: var(--gone); color: #f3b9bb; }
+.pill.none { background: var(--grey); color: #d7dae0; }
+.num { font-variant-numeric: tabular-nums; }
+.big { font-size: 16px; font-weight: 650; }
+.bar { height: 6px; width: 130px; background: #33383f; border-radius: 3px; overflow: hidden; margin: 5px 0 3px; }
+.bar i { display: block; height: 100%; }
+.down { color: #ff8f8f; } .up { color: #8fd69c; }
+.strip { display: flex; flex-wrap: wrap; gap: 3px; max-width: 330px; margin-top: 6px; }
+.cell { width: 11px; height: 16px; border-radius: 2px; }
+.nowrap { white-space: nowrap; }
+tr.detail > td { background: #15181b; padding: 14px 18px 18px; }
+.dgrid { display: flex; flex-wrap: wrap; gap: 24px; }
+.dgrid > div { flex: 1 1 420px; min-width: 0; }
+.dgrid > div.prices { flex: 0 1 300px; }
+.dgrid h3 { margin: 0 0 8px; font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); font-weight: 600; }
+table.perfs { min-width: 0; width: 100%; }
+table.perfs td { padding: 5px 10px 5px 0; border-bottom: 1px dashed var(--line); vertical-align: middle; }
+table.perfs .bar { width: 110px; margin: 0; }
+.note { color: var(--muted); font-size: 12px; }
+.plist { margin-bottom: 12px; }
+.plist .pname { font-weight: 600; margin-bottom: 3px; font-size: 12.5px; }
+.prow { display: flex; justify-content: space-between; gap: 14px; border-bottom: 1px dashed var(--line); padding: 3px 0; font-size: 13px; }
+.prow span:first-child { color: var(--muted); }
+.ptext { white-space: pre-line; color: var(--muted); font-size: 13px; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-top: 12px; color: var(--muted); font-size: 12px; align-items: center; }
+.legend span { display: inline-flex; align-items: center; gap: 5px; }
+.errors { margin-top: 26px; border: 1px solid #7a2e31; background: #1d1213; border-radius: 10px; padding: 14px 18px; }
+.errors h2 { margin: 0 0 10px; font-size: 14px; color: #ff8f8f; }
+.errors a { color: #ffb3b3; font-family: Consolas, monospace; font-size: 12.5px; word-break: break-all; }
+.errors div { margin-bottom: 8px; }
+.errors small { display: block; color: var(--muted); }
+.empty { padding: 30px; text-align: center; color: var(--muted); }
+</style>
 </head>
 <body>
-    <h1>Theater List</h1>
-    <div class="timestamp">Generated on: {{TIMESTAMP}}</div>
-    
-    <table id="myTable">
-        <thead>
-            <tr>
-                <th class="sort" onclick="sortTable(0)">Play Name</th>
-                <th class="sort" onclick="sortTable(1)">Start Date</th>
-                <th class="sort" onclick="sortTable(2)">End Date</th>
-                <th class="sort" onclick="sortTable(3)">Total Days</th>
-                <th class="sort" onclick="sortTable(4)">Seat Availability</th>
-                <th class="sort" onclick="sortTable(5)">Sold Out</th>
-                <th>Prices</th>
-            </tr>
-        </thead>
-        <tbody>
-`
+<header><h1>Theatre availability</h1><span class="stamp" id="stamp"></span></header>
+<div class="summary" id="summary"></div>
+<div class="controls">
+    <input id="q" type="search" placeholder="Filter by title or venue…">
+    <label>Sort <select id="sort">
+        <option value="urgency">Urgency</option>
+        <option value="sold">% of seats gone</option>
+        <option value="free">Seats left (fewest first)</option>
+        <option value="next">Next bookable date</option>
+        <option value="last">Closing soonest</option>
+        <option value="speed">Selling fastest</option>
+        <option value="title">Title</option>
+    </select></label>
+    <label>Site <select id="site"><option value="">All</option></select></label>
+</div>
+<div class="wrap"><table>
+    <thead><tr><th>Play</th><th>Urgency</th><th>Seats left</th><th>Dates</th><th>Period</th><th>Prices</th></tr></thead>
+    <tbody id="rows"></tbody>
+</table></div>
+<div class="legend">
+    <span>Each block is one performance:</span>
+    <span><i class="cell" style="background:var(--green)"></i>60%+ free</span>
+    <span><i class="cell" style="background:var(--yellow)"></i>30–60%</span>
+    <span><i class="cell" style="background:var(--orange)"></i>10–30%</span>
+    <span><i class="cell" style="background:var(--red)"></i>under 10%</span>
+    <span><i class="cell" style="background:var(--gone)"></i>sold out</span>
+    <span><i class="cell" style="background:var(--grey)"></i>not on sale</span>
+</div>
+<div id="errors"></div>
+<script>
+var DATA = `
 
-const HTML_TEMPLATE_END = `
-        </tbody>
-    </table>
+const REPORT_TAIL = String.raw`;
+(function () {
+    var LEVELS = { now: 'Book now', soon: 'Book soon', relaxed: 'No rush', soldout: 'Sold out', none: 'Not on sale' };
+    var RANK = { now: 0, soon: 1, relaxed: 2, soldout: 3, none: 4 };
+    var DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    var MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    var state = { q: '', sort: 'urgency', site: '', level: '', open: {} };
 
-    {{ERRORS}}
+    function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
+    function parse(dt) { var p = dt.split(/[-T:]/).map(Number); return new Date(p[0], p[1] - 1, p[2], p[3] || 0, p[4] || 0); }
+    function fmtDate(dt, withYear) { if (!dt) return '—'; var d = parse(dt); return DAYS[d.getDay()] + ' ' + d.getDate() + ' ' + MONTHS[d.getMonth()] + (withYear ? ' ' + d.getFullYear() : ''); }
+    function fmtNum(n) { return n == null ? '?' : n.toLocaleString('en-US'); }
+    function color(p) {
+        if (p.status === 'soldout') return 'var(--gone)';
+        if (p.status !== 'available') return 'var(--grey)';
+        if (p.pct == null) return '#5b8def';
+        return p.pct < 10 ? 'var(--red)' : p.pct < 30 ? 'var(--orange)' : p.pct < 60 ? 'var(--yellow)' : 'var(--green)';
+    }
+    function perfLabel(p) {
+        if (p.status === 'soldout') return 'Sold out';
+        if (p.status !== 'available') return 'Not on sale';
+        if (p.free == null) return p.pct == null ? 'Available' : p.pct + '% free';
+        return fmtNum(p.free) + (p.total ? ' / ' + fmtNum(p.total) : '') + ' free' + (p.pct != null ? ' (' + p.pct + '%)' : '');
+    }
+    function trendHtml(t) {
+        if (!t) return '';
+        var per = t.days >= 1 ? Math.round(t.days) + 'd' : Math.max(1, Math.round(t.days * 24)) + 'h';
+        if (t.delta === 0) return '<span class="note">no change in ' + per + '</span>';
+        return '<span class="' + (t.delta < 0 ? 'down' : 'up') + '">' + (t.delta < 0 ? '▼ ' : '▲ ') + fmtNum(Math.abs(t.delta)) + '</span> <span class="note">in ' + per + '</span>';
+    }
+    function speed(p) { var t = p.stats.trend; return t && t.days > 0 ? -t.delta / t.days : 0; }
 
-    <script>
-        function changePrice(cellId, direction) {
-            var container = document.getElementById(cellId);
-            var currentIndex = parseInt(container.getAttribute('data-current'));
-            var total = parseInt(container.getAttribute('data-total'));
-            
-            // Calculate new index (looping)
-            var newIndex = currentIndex + direction;
-            if (newIndex >= total) newIndex = 0;
-            if (newIndex < 0) newIndex = total - 1;
-            
-            // Hide current
-            document.getElementById(cellId + '-' + currentIndex).style.display = 'none';
-            
-            // Show new
-            var newList = document.getElementById(cellId + '-' + newIndex);
-            newList.style.display = 'block';
-            
-            // Update Title
-            var titleEl = document.getElementById('title-' + cellId);
-            if(titleEl) titleEl.innerText = newList.getAttribute('data-name');
-            
-            // Update State
-            container.setAttribute('data-current', newIndex);
-        }
-        function sortTable(n) {
-            var table, rows, switching, i, x, y, shouldSwitch, dir, switchcount = 0;
-            table = document.getElementById("myTable");
-            switching = true;
-            dir = "asc"; 
-            
-            while (switching) {
-                switching = false;
-                rows = table.rows;
-                
-                for (i = 1; i < (rows.length - 1); i++) {
-                    shouldSwitch = false;
-                    x = rows[i].getElementsByTagName("TD")[n];
-                    y = rows[i + 1].getElementsByTagName("TD")[n];
-                    
-                    // Check for custom data attribute (numbers/dates) or text
-                    var xVal = x.getAttribute("data-sort") || x.innerHTML.toLowerCase();
-                    var yVal = y.getAttribute("data-sort") || y.innerHTML.toLowerCase();
-                    
-                    // Convert to number ONLY for specific columns (Days, Availability, Sold Out)
-                    // Columns 0 (Name), 1 (Start), and 2 (End) should always be string/text sorts
-                    if (n > 2 && !isNaN(parseFloat(xVal)) && isFinite(xVal)) {
-                        xVal = parseFloat(xVal);
-                        yVal = parseFloat(yVal);
-                    }
+    var SORTS = {
+        urgency: function (a, b) { return RANK[a.stats.level] - RANK[b.stats.level] || (b.stats.soldPct || 0) - (a.stats.soldPct || 0) || (a.stats.daysLeft || 0) - (b.stats.daysLeft || 0); },
+        sold: function (a, b) { return (b.stats.soldPct == null ? -1 : b.stats.soldPct) - (a.stats.soldPct == null ? -1 : a.stats.soldPct); },
+        free: function (a, b) { return (a.stats.free == null ? 1e9 : a.stats.free) - (b.stats.free == null ? 1e9 : b.stats.free); },
+        next: function (a, b) { return (a.stats.nextBookable || '9').localeCompare(b.stats.nextBookable || '9'); },
+        last: function (a, b) { return (a.stats.lastBookable || '9').localeCompare(b.stats.lastBookable || '9'); },
+        speed: function (a, b) { return speed(b) - speed(a); },
+        title: function (a, b) { return a.title.localeCompare(b.title, 'el'); }
+    };
 
-                    if (dir == "asc") {
-                        if (xVal > yVal) { shouldSwitch = true; break; }
-                    } else if (dir == "desc") {
-                        if (xVal < yVal) { shouldSwitch = true; break; }
-                    }
-                }
-                if (shouldSwitch) {
-                    rows[i].parentNode.insertBefore(rows[i + 1], rows[i]);
-                    switching = true;
-                    switchcount ++; 
-                } else {
-                    if (switchcount == 0 && dir == "asc") {
-                        dir = "desc";
-                        switching = true;
-                    }
-                }
-            }
-        }
-    </script>
+    function rowHtml(p) {
+        var s = p.stats, h = '';
+        var strip = p.perfs.map(function (f) {
+            return '<i class="cell" style="background:' + color(f) + '" title="' + esc(fmtDate(f.dt) + ' ' + f.dt.slice(11) + ' — ' + perfLabel(f)) + '"></i>';
+        }).join('');
+        var seats = s.nBookable === 0 ? '<span class="big num">0</span>'
+            : '<span class="big num">' + fmtNum(s.free) + '</span>' + (s.capacity ? ' <span class="note num">of ' + fmtNum(s.capacity) + '</span>' : '');
+        var barColor = s.soldPct == null ? 'var(--grey)' : s.soldPct >= 80 ? 'var(--red)' : s.soldPct >= 50 ? 'var(--orange)' : 'var(--green)';
+        var counts = [s.nBookable + ' bookable'];
+        if (s.nSoldOut) counts.push(s.nSoldOut + ' sold out');
+        if (s.nInactive) counts.push(s.nInactive + ' not on sale');
+        var period = s.nextBookable
+            ? '<div class="nowrap">' + fmtDate(s.nextBookable) + ' → ' + fmtDate(s.lastBookable) + '</div><div class="sub">' + (s.daysLeft <= 0 ? 'ends today' : 'last seats in ' + s.daysLeft + ' days') + '</div>'
+            : (s.lastDate ? '<div class="nowrap note">until ' + fmtDate(s.lastDate) + '</div>' : '<span class="note">—</span>');
+
+        h += '<tr class="play' + (state.open[p.key] ? ' open' : '') + '" data-key="' + esc(p.key) + '">';
+        h += '<td><a class="title" href="' + esc(p.url) + '" target="_blank" rel="noopener">' + esc(p.title) + '</a><div class="sub"><span class="src">' + esc(p.siteLabel) + '</span>' + esc(p.venue) + '</div></td>';
+        h += '<td><span class="pill ' + s.level + '">' + LEVELS[s.level] + '</span><div class="sub">' + esc(s.reason) + '</div></td>';
+        h += '<td>' + seats + '<div class="bar" title="' + (s.soldPct == null ? 'unknown' : s.soldPct + '% of all seats gone') + '"><i style="width:' + (s.soldPct || 0) + '%;background:' + barColor + '"></i></div><div class="sub">' + (s.soldPct == null ? '' : '<span class="num">' + s.soldPct + '%</span> gone ') + trendHtml(s.trend) + '</div></td>';
+        h += '<td><div class="note">' + counts.join(' · ') + '</div><div class="strip">' + strip + '</div></td>';
+        h += '<td>' + period + '</td>';
+        h += '<td class="nowrap">' + (esc(p.priceRange) || '<span class="note">—</span>') + '</td>';
+        h += '</tr>';
+        if (state.open[p.key]) h += detailHtml(p);
+        return h;
+    }
+
+    function detailHtml(p) {
+        var rows = p.perfs.map(function (f) {
+            var gone = f.status === 'available' && f.pct != null ? 100 - f.pct : (f.status === 'soldout' ? 100 : 0);
+            var delta = f.delta ? '<span class="' + (f.delta < 0 ? 'down' : 'up') + ' num">' + (f.delta < 0 ? '▼ ' : '▲ ') + Math.abs(f.delta) + '</span>' : '';
+            return '<tr><td class="nowrap">' + fmtDate(f.dt, true) + '</td><td class="num">' + f.dt.slice(11) + '</td>' +
+                '<td><div class="bar"><i style="width:' + gone + '%;background:' + color(f) + '"></i></div></td>' +
+                '<td class="num nowrap">' + perfLabel(f) + '</td><td class="nowrap">' + delta + '</td><td class="note">' + esc(f.note) + '</td></tr>';
+        }).join('');
+        var prices = p.priceLists.map(function (l, i) {
+            return '<div class="plist">' + (p.priceLists.length > 1 ? '<div class="pname">' + esc(l.name || 'Price list ' + (i + 1)) + '</div>' : '') +
+                l.items.map(function (it) { return '<div class="prow"><span>' + esc(it.label) + '</span><span class="num">' + esc(it.price) + '€</span></div>'; }).join('') + '</div>';
+        }).join('');
+        if (p.priceText) prices += '<div class="ptext">' + esc(p.priceText) + '</div>';
+        return '<tr class="detail"><td colspan="6"><div class="dgrid"><div><h3>Performances</h3>' +
+            (rows ? '<table class="perfs">' + rows + '</table>' : '<span class="note">No upcoming performances listed.</span>') +
+            '</div><div class="prices"><h3>Prices</h3>' + (prices || '<span class="note">Not listed</span>') + '</div></div></td></tr>';
+    }
+
+    function render() {
+        var q = state.q.toLowerCase();
+        var list = DATA.plays.filter(function (p) {
+            return (!state.site || p.site === state.site) && (!state.level || p.stats.level === state.level) &&
+                (!q || (p.title + ' ' + p.venue).toLowerCase().indexOf(q) !== -1);
+        }).sort(SORTS[state.sort]);
+        document.getElementById('rows').innerHTML = list.map(rowHtml).join('') || '<tr><td colspan="6" class="empty">Nothing to show.</td></tr>';
+
+        var counts = {};
+        DATA.plays.forEach(function (p) { counts[p.stats.level] = (counts[p.stats.level] || 0) + 1; });
+        document.getElementById('summary').innerHTML = Object.keys(LEVELS).filter(function (l) { return counts[l]; }).map(function (l) {
+            return '<span class="chip' + (state.level === l ? ' on' : '') + '" data-level="' + l + '"><b>' + counts[l] + '</b> ' + LEVELS[l].toLowerCase() + '</span>';
+        }).join('');
+    }
+
+    document.getElementById('stamp').textContent = DATA.plays.length + ' plays · generated ' + DATA.generated;
+    var sites = {};
+    DATA.plays.forEach(function (p) { sites[p.site] = p.siteLabel; });
+    document.getElementById('site').innerHTML += Object.keys(sites).map(function (k) { return '<option value="' + esc(k) + '">' + esc(sites[k]) + '</option>'; }).join('');
+    document.getElementById('q').addEventListener('input', function (e) { state.q = e.target.value; render(); });
+    document.getElementById('sort').addEventListener('change', function (e) { state.sort = e.target.value; render(); });
+    document.getElementById('site').addEventListener('change', function (e) { state.site = e.target.value; render(); });
+    document.getElementById('summary').addEventListener('click', function (e) {
+        var chip = e.target.closest('.chip'); if (!chip) return;
+        state.level = state.level === chip.dataset.level ? '' : chip.dataset.level; render();
+    });
+    document.getElementById('rows').addEventListener('click', function (e) {
+        if (e.target.closest('a') || e.target.closest('tr.detail')) return;
+        var tr = e.target.closest('tr.play'); if (!tr) return;
+        state.open[tr.dataset.key] = !state.open[tr.dataset.key]; render();
+    });
+    if (DATA.errors.length) {
+        document.getElementById('errors').innerHTML = '<div class="errors"><h2>Failed links (' + DATA.errors.length + ')</h2>' + DATA.errors.map(function (x) {
+            return '<div><a href="' + esc(x.url) + '" target="_blank" rel="noopener">' + esc(x.url) + '</a><small>' + esc(x.msg) + '</small></div>';
+        }).join('') + '</div>';
+    }
+    render();
+})();
+</script>
 </body>
 </html>
 `
 
-// --- HELPER FUNCTIONS ---
-function sleep(ms) {
-    return new Promise(resolve => setTimeout(resolve, ms))
-}
-
-function isCacheFresh(filepath) {
-    if (!fs.existsSync(filepath)) return false
-    const stats = fs.statSync(filepath)
-    const age = Date.now() - stats.mtimeMs
-    return age < CACHE_MAX_AGE
-}
-
-// Simple fetch wrapper
-async function fetchUrl(url) {
-    const response = await fetchWithCookies(url, {
-        headers: HEADERS,
-        redirect: 'follow'
-    })
-    if (!response.ok) throw new Error(`HTTP Error: ${response.status}`)
-    return await response.text()
-}
-
-function processPageData(page) {
-    const data = { dates: [] }
-    let totalSoldOut = 0
-    let totalAvailable = 0
-    let totalAvailablePrcnt = 0
-
-    const events = page.json?.events || []
-
-    events.forEach(event => {
-        if (event.isBookingActive) {
-            totalAvailable++
-            totalAvailablePrcnt += event['availability-percentage']
-            const date = event['event-date']?.split('T')[0]
-            if (date && !data.dates.includes(date)) {
-                data.dates.push(date)
-            }
-        } else if (event.isSoldout) {
-            totalSoldOut++
-        }
-    })
-
-    data.dates.sort()
-
-    data.min_date = data.dates.length > 0 ? data.dates[0] : "N/A"
-    data.max_date = data.dates.length > 0 ? data.dates[data.dates.length - 1] : "N/A"
-    data.total_days = data.dates.length
-
-    data.total_sold_out = totalSoldOut
-    data.total_available = totalAvailable
-    data.total_events = totalSoldOut + totalAvailable
-
-    data.availability = 0
-    if (totalAvailable > 0) {
-        data.availability = Math.round(totalAvailablePrcnt / totalAvailable)
-    }
-
-    const pricelists = page.json?.pricelists || []
-
-    // Generate a unique ID for this cell to help the targeting
-    const cellId = 'prices-' + Math.random().toString(36).slice(2, 9)
-    let allListsHtml = ""
-
-    if (pricelists.length == 0) {
-        data.pricesWidget = `<div style="color:#666; font-size:0.8em;">N/A</div>`
-    } else {
-        let navHtml = ""
-        if (pricelists.length > 1) {
-            navHtml = `
-            <div class="price-nav">
-                <div class="nav-btn" onclick="changePrice('${cellId}', -1)">&#8249;</div>
-                <div class="nav-title" id="title-${cellId}">Category 1</div>
-                <div class="nav-btn" onclick="changePrice('${cellId}', 1)">&#8250;</div>
-            </div>`
-        }
-
-        // Generate the lists
-        pricelists.forEach((list, index) => {
-            const isVisible = index == 0 ? '' : 'display: none;'
-            const listName = list.name || `Category ${index + 1}` // Use API name if exists, else generic
-
-            let listHtml = `<div id="${cellId}-${index}" class="price-category" data-name="${listName}" style="${isVisible}">`
-
-            list.discounts.forEach(price => {
-                listHtml += `
-                    <div class="price-row">
-                        <span class="price-label">${price["discount-name"]}</span>
-                        <span class="price-val">${price["price"]}€</span>
-                    </div>`
-            })
-            listHtml += `</div>`
-            allListsHtml += listHtml
-        })
-
-        data.pricesWidget = `
-            <div class="price-container" id="${cellId}" data-current="0" data-total="${pricelists.length}">
-                ${navHtml}
-                ${allListsHtml}
-            </div>`
-    }
-
-    page.data = data
-    return page
-}
-
-function generateHtmlRow(page) {
-    const d = page.data
-    return `
-    <tr>
-        <td class='col-name' data-sort='${page.name}'><a href='${page.url}' target='_blank'>${page.name || 'Unknown'}</a></td>
-        <td data-sort='${d.min_date}'>${d.min_date}</td>
-        <td data-sort='${d.max_date}'>${d.max_date}</td>
-        <td data-sort='${d.total_available}'>${d.total_available}</td>
-        <td data-sort='${d.availability}'>
-            <div style='display:flex; align-items:center;'>
-                <div class='availability-bar-bg'>
-                    <div class='availability-bar-fill' style='width:${d.availability}%'></div>
-                </div>
-                <span class='availability-text'>${d.availability}%</span>
-            </div>
-        </td>
-        <td data-sort='${d.total_sold_out}'>${d.total_sold_out}/${d.total_events}</td>
-        <td>${d.pricesWidget}</td>
-    </tr>`
-}
-
 // --- MAIN EXECUTION ---
-(async () => {
-    if (!fs.existsSync(JSON_DIR)) fs.mkdirSync(JSON_DIR)
-
-    if (!fs.existsSync(IN_DIR)) {
-        const defaultText =
-            "Paste the theatre links under here, separated by new line"
-        fs.writeFileSync(IN_DIR, defaultText, 'utf-8')
-        process.exit()
+;(async () => {
+    if (!fs.existsSync(IN_FILE)) {
+        fs.writeFileSync(IN_FILE, '# Paste more.com / ticketservices.gr event links under here, one per line\n', 'utf-8')
+        console.log(`Created ${IN_FILE} - add your links there and run again.`)
+        return
     }
+    fs.mkdirSync(CACHE_DIR, { recursive: true })
 
-    const fileContent = fs.readFileSync(IN_DIR, 'utf-8')
-    const links = fileContent.split(/\r?\n/).map(l => l.trim()).filter(l => l.startsWith('http'))
-
-    const pages = []
-    const invalids = []
+    const links = [...new Set(fs.readFileSync(IN_FILE, 'utf-8').split(/\r?\n/).map(l => l.trim()).filter(l => /^https?:\/\//i.test(l)))]
+    const history = readJson(HISTORY_FILE, {})
+    const now = new Date()
+    const plays = []
+    const errors = []
+    let fetched = 0
 
     for (const url of links) {
-        const engName = url.split('/').slice(-2)[0] || 'unknown'
-        const jsonPath = JSON_DIR + `${engName}.json`
-        let page = { engName, url, json: null }
+        const info = identify(url)
+        if (!info) {
+            errors.push({ url, msg: 'Unsupported site (only more.com and ticketservices.gr links work)' })
+            continue
+        }
+        const cachePath = path.join(CACHE_DIR, info.key + '.json')
+        let play = null
 
-        // Caching check
-        if (isCacheFresh(jsonPath)) {
-            try {
-                page.json = JSON.parse(fs.readFileSync(jsonPath, 'utf-8'))
-            } catch (e) { page.json = null }
+        if (!FORCE) {
+            const cached = readJson(cachePath, null)
+            if (cached && cached.url === url && now.getTime() - cached.fetchedAt < CACHE_MAX_AGE) play = cached
         }
 
-        // Network Fetch
-        if (!page.json) {
+        if (!play) {
             try {
+                if (fetched > 0) await sleep(Math.random() * 3000 + 2000)
+                fetched++
                 console.log(`Loading ${url}`)
-                const html = await fetchUrl(url)
+                const parsed = info.site.parse(await fetchPage(url))
+                play = Object.assign({ key: info.key, site: info.site.id, siteLabel: info.site.label, url, fetchedAt: Date.now() }, parsed)
+                if (!play.title) play.title = info.slug
+                fs.writeFileSync(cachePath, JSON.stringify(play, null, 2), 'utf-8')
 
-                const regex = /(?:bookingPanel\.init|scheduleDisplay\.initCalendar)\s*\((.*?)\);/s
-                const match = html.match(regex)
-
-                if (!match) throw new Error("No JSON data found (Regex failed)")
-
-                page.json = JSON.parse(match[1])
-                fs.writeFileSync(jsonPath, JSON.stringify(page.json, null, 2), 'utf-8')
-
-                const sleepTime = Math.random() * 3000 + 2000
-                await sleep(sleepTime)
-
+                const snapshot = { t: play.fetchedAt, p: {} }
+                for (const p of play.perfs) snapshot.p[p.id] = p.free
+                history[info.key] = (history[info.key] || []).concat(snapshot).slice(-HISTORY_MAX_SNAPSHOTS)
             } catch (e) {
-                invalids.push({ url, msg: `Network Error: ${e.message}` })
+                console.log(`  failed: ${e.message}`)
+                errors.push({ url, msg: e.message })
                 continue
             }
         }
 
-        // Data processing
         try {
-            page.name = engName
-            if (page.json?.plays?.length > 0) {
-                page.name = page.json.plays[0]['play-title'].trim()
-            }
-
-            page = processPageData(page)
-            pages.push(page)
-
+            plays.push(computeStats(play, history, now))
         } catch (e) {
-            invalids.push({ url, msg: `Data Error: ${e.message}` })
+            errors.push({ url, msg: `Data error: ${e.message}` })
         }
     }
 
-    const now = new Date().toLocaleString('en-GB', { hour12: false })
-    let htmlContent = HTML_TEMPLATE_START.replace('{{TIMESTAMP}}', now)
+    fs.writeFileSync(HISTORY_FILE, JSON.stringify(history), 'utf-8')
 
-    pages.forEach(page => {
-        htmlContent += generateHtmlRow(page)
-    })
+    const data = { generated: now.toLocaleString('en-GB', { hour12: false }), plays, errors }
+    const json = JSON.stringify(data).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')
+    fs.writeFileSync(OUTPUT_HTML, REPORT_HEAD + json + REPORT_TAIL, 'utf-8')
 
-    let errorSection = ""
-    if (invalids.length > 0) {
-        const errorRows = invalids.map(item => `
-            <li class="error-item">
-                <a href="${item.url}" target="_blank" class="error-link">${item.url}</a>
-                <div class="error-msg">${item.msg}</div>
-            </li>
-        `).join('')
-
-        errorSection = `
-            <div class="error-container">
-                <div class="error-title">Failed Links (${invalids.length})</div>
-                <ul class="error-list">${errorRows}</ul>
-            </div>`
-    }
-
-    htmlContent += HTML_TEMPLATE_END.replace('{{ERRORS}}', errorSection)
-
-    fs.writeFileSync(OUTPUT_HTML, htmlContent, 'utf-8')
-
+    console.log(`\n${plays.length} plays written to ${OUTPUT_HTML} (${fetched} fetched, ${links.length - fetched - errors.filter(e => /Unsupported/.test(e.msg)).length} from cache), ${errors.length} failed.`)
 })()

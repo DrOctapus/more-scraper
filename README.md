@@ -1,9 +1,16 @@
+# Theatre availability
+
+Collects the seat availability of plays from **more.com** and **ticketservices.gr** into one page, sorted by how urgently you should book.
+
 Requires *node.js*.
 
-To execute, `cd` in the directory of the script, run `npm install` once and then `node scraper.js`.
+1. `cd` in the directory of the script and run `npm install` once.
+2. Run `node scraper.js`. The first run creates `links.txt`.
+3. Paste the event links in `links.txt`, one per line, and run it again.
+4. Open `report.html`.
 
-When executed, it creates a `links.txt` with simple instructions on how to populate it.
+Pages are cached for 6 hours in `data/cache/`; `node scraper.js --force` ignores the cache. Every fetch also adds a snapshot to `data/history.json`, which is used to show how fast seats are selling.
 
-When execeuted with a populated `links.txt` it scrapes the htmls for the json objects from which it extracts performance dates and prices.
+On more.com the hall capacity is estimated from the free seats and their percentage. On ticketservices.gr prices are read from the event description text.
 
-Can be compiled with the node module `pkg` installed with the command `pkg scraper.js --targets node18-win-x64 --output scraper.exe --compress GZip`
+Can be compiled with the node module `pkg`, by running `compile.bat`.
