@@ -1,0 +1,7 @@
+node_modules/
+json/
+data/
+links.txt
+links.bak*
+report.html
+*.exe

@@ -1,0 +1,10 @@
+{
+  "pkg": {
+    "scripts": "node_modules/fetch-cookie/**/*.js",
+    "assets": "node_modules/tough-cookie/**/*.js"
+  },
+  "dependencies": {
+    "fetch-cookie": "^3.2.0",
+    "node-fetch": "^2.7.0"
+  }
+}

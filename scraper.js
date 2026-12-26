@@ -1,4 +1,10 @@
 const fs = require('fs')
+const nodeFetch = require('node-fetch')
+const fetchCookieModule = require("fetch-cookie")
+require('events').EventEmitter.defaultMaxListeners = 50
+
+const makeFetchCookie = fetchCookieModule.default || fetchCookieModule
+const fetchWithCookies = makeFetchCookie(nodeFetch)
 
 // --- CONFIGURATION ---
 const HOURS = 6
@@ -11,7 +17,11 @@ const OUTPUT_HTML = './report.html'
 // Headers to mimic a browser
 const HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-    'Referer': 'https://www.google.com/'
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7',
+    'Accept-Language': 'en-US,en;q=0.9,el;q=0.8',
+    'Cache-Control': 'max-age=0',
+    'Connection': 'keep-alive',
+    'Upgrade-Insecure-Requests': '1'
 }
 
 // --- HTML TEMPLATE
@@ -223,7 +233,10 @@ function isCacheFresh(filepath) {
 
 // Simple fetch wrapper
 async function fetchUrl(url) {
-    const response = await fetch(url, { headers: HEADERS })
+    const response = await fetchWithCookies(url, {
+        headers: HEADERS,
+        redirect: 'follow'
+    })
     if (!response.ok) throw new Error(`HTTP Error: ${response.status}`)
     return await response.text()
 }

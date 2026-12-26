@@ -1,6 +1,6 @@
 Requires *node.js*.
 
-To exexcute `cd` in the directory of the script and run `node scrap.js`.
+To execute, `cd` in the directory of the script, run `npm install` once and then `node scraper.js`.
 
 When executed, it creates a `links.txt` with simple instructions on how to populate it.
 

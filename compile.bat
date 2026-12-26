@@ -1,0 +1,1 @@
+pkg scraper.js --targets node18-win-x64 --output scraper.exe --compress GZip
