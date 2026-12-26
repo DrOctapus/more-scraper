@@ -2,6 +2,7 @@ node_modules/
 json/
 data/
 links.txt
-links.bak*
+*.bak*
+*.ps1
 report.html
 *.exe

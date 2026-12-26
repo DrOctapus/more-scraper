@@ -1,5 +1,7 @@
 const fs = require('fs')
 const path = require('path')
+const { pathToFileURL } = require('url')
+const { spawnSync } = require('child_process')
 const nodeFetch = require('node-fetch')
 const fetchCookieModule = require('fetch-cookie')
 require('events').EventEmitter.defaultMaxListeners = 50
@@ -16,10 +18,14 @@ const OUTPUT_HTML = './report.html'
 const DATA_DIR = './data/'
 const CACHE_DIR = DATA_DIR + 'cache/'
 const HISTORY_FILE = DATA_DIR + 'history.json'
+const STATE_FILE = DATA_DIR + 'state.json'
 const HISTORY_MAX_SNAPSHOTS = 80
 const TREND_WINDOW_DAYS = 7
+const FORECAST_MIN_DAYS = 0.9 // history needed before predicting a sell-out
+const CHANGES_KEEP_DAYS = 7
 
 const FORCE = process.argv.includes('--force') // ignore the cache
+const NOTIFY = process.argv.includes('--notify') // Windows notification when something changed
 
 const HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
@@ -266,6 +272,29 @@ function daysUntil(dt, now) {
     return Math.round((new Date(y, mo - 1, d) - today) / 86400000)
 }
 
+// Straight-line projection of the recent selling speed, for each date and for the whole run
+function forecast(play, bookable, span, now) {
+    let sold = 0, free = 0, filling = 0
+    for (const p of bookable) {
+        if (p.delta === undefined) continue
+        sold -= p.delta
+        free += p.free
+        if (p.delta > -2) continue // one seat is noise
+        const fullAt = play.fetchedAt + p.free / (-p.delta / span) * 86400000
+        if (fullAt < new Date(p.dt).getTime()) {
+            p.fullBy = localIso(new Date(Math.max(fullAt, now.getTime()))).slice(0, 10)
+            filling++
+        }
+    }
+    let sellOutIn = null
+    if (sold >= 5) {
+        const fullAt = play.fetchedAt + free / (sold / span) * 86400000
+        const lastShow = new Date(bookable[bookable.length - 1].dt).getTime()
+        if (fullAt < lastShow) sellOutIn = Math.max(1, Math.ceil((fullAt - now.getTime()) / 86400000))
+    }
+    return { sellOutIn, filling }
+}
+
 function computeStats(play, history, now) {
     const nowIso = localIso(now)
     play.perfs = play.perfs.filter(p => p.dt >= nowIso).sort((a, b) => a.dt.localeCompare(b.dt))
@@ -295,13 +324,14 @@ function computeStats(play, history, now) {
         lastBookable: bookable.length ? bookable[bookable.length - 1].dt : null,
         lastDate: perfs.length ? perfs[perfs.length - 1].dt : null,
         daysLeft: bookable.length ? daysUntil(bookable[bookable.length - 1].dt, now) : null,
-        trend: null
+        trend: null,
+        forecast: null
     }
 
     // Selling speed: compare with an older snapshot of the same performances
-    const snaps = (history[play.key] || []).filter(x => x.t <= now.getTime() - 3 * 3600000)
+    const snaps = (history[play.key] || []).filter(x => x.t <= play.fetchedAt - 3 * 3600000)
     if (snaps.length) {
-        const windowStart = now.getTime() - TREND_WINDOW_DAYS * 86400000
+        const windowStart = play.fetchedAt - TREND_WINDOW_DAYS * 86400000
         const base = snaps.find(x => x.t >= windowStart) || snaps[snaps.length - 1]
         let delta = 0, matched = 0
         for (const p of perfs) {
@@ -311,7 +341,9 @@ function computeStats(play, history, now) {
             delta += p.delta
             matched++
         }
-        if (matched) s.trend = { delta, days: Math.round((now.getTime() - base.t) / 8640000) / 10 }
+        const span = (play.fetchedAt - base.t) / 86400000
+        if (matched) s.trend = { delta, days: Math.round(span * 10) / 10 }
+        if (matched && span >= FORECAST_MIN_DAYS) s.forecast = forecast(play, bookable, span, now)
     }
 
     if (!bookable.length) {
@@ -323,12 +355,107 @@ function computeStats(play, history, now) {
         else if (s.soldPct !== null && s.soldPct >= 50) reasons.soon.push(`${s.soldPct}% of all seats gone`)
         if (s.daysLeft <= 7) reasons.now.push(s.daysLeft <= 0 ? 'last bookable date is today' : `last bookable date in ${s.daysLeft}d`)
         else if (s.daysLeft <= 21) reasons.soon.push(`last bookable date in ${s.daysLeft}d`)
+        const sellOut = s.forecast && s.forecast.sellOutIn
+        if (sellOut && sellOut <= 7) reasons.now.push(`sells out in ~${sellOut}d at this pace`)
+        else if (sellOut && sellOut <= 21) reasons.soon.push(`sells out in ~${sellOut}d at this pace`)
         if (bookable.length <= 2) reasons.now.push(bookable.length === 1 ? 'only 1 date left with seats' : 'only 2 dates left with seats')
         s.level = reasons.now.length ? 'now' : (reasons.soon.length ? 'soon' : 'relaxed')
         s.reason = (reasons.now.length ? reasons.now : reasons.soon).join(' · ') || (s.soldPct !== null ? `${s.soldPct}% of all seats gone` : 'Seats available')
     }
     play.stats = s
     return play
+}
+
+// --- CHANGES SINCE THE PREVIOUS RUN ---
+const LEVEL_NAMES = { now: 'Book now', soon: 'Book soon', relaxed: 'No rush', soldout: 'Sold out', none: 'Not on sale' }
+const LEVEL_RANK = { now: 0, soon: 1, relaxed: 2 }
+
+function shortDate(dt) {
+    const d = new Date(dt)
+    return d.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' }).replace(',', '')
+}
+
+function dateList(dts) {
+    const names = [...new Set([...dts].sort().map(shortDate))]
+    return names.slice(0, 4).join(', ') + (names.length > 4 ? ` +${names.length - 4} more` : '')
+}
+
+// tone: 'bad' = harder to get a seat, 'good' = easier, '' = neutral
+function diffPlay(before, play, nowIso) {
+    const out = []
+    const groups = { soldout: [], reopened: [], added: [], stopped: [], removed: [], moved: [] }
+    const current = new Set()
+    for (const p of play.perfs) {
+        current.add(p.id)
+        const old = before.perfs[p.id]
+        if (!old) { groups.added.push(p.dt); continue }
+        const [oldDt, oldStatus] = old
+        if (oldDt !== p.dt) groups.moved.push(p.dt)
+        if (oldStatus === p.status) continue
+        if (p.status === 'soldout') groups.soldout.push(p.dt)
+        else if (p.status === 'available') groups.reopened.push(p.dt)
+        else if (oldStatus === 'available') groups.stopped.push(p.dt)
+    }
+    for (const id in before.perfs) {
+        const [dt, status] = before.perfs[id]
+        if (!current.has(id) && dt >= nowIso && status === 'available') groups.removed.push(dt)
+    }
+
+    const from = before.level, to = play.stats.level
+    if (from !== to) {
+        const a = LEVEL_RANK[from], b = LEVEL_RANK[to]
+        const tone = to === 'soldout' || (a !== undefined && b !== undefined && b < a) ? 'bad' : (b !== undefined ? 'good' : '')
+        out.push({ tone, text: `${LEVEL_NAMES[from]} → ${LEVEL_NAMES[to]} (${play.stats.reason})` })
+    }
+    const add = (list, tone, label) => {
+        if (list.length) out.push({ tone, text: `${list.length} ${list.length === 1 ? 'date' : 'dates'} ${label}: ${dateList(list)}` })
+    }
+    add(groups.soldout, 'bad', 'sold out')
+    add(groups.stopped, 'bad', 'no longer on sale')
+    add(groups.removed, 'bad', 'no longer listed')
+    add(groups.reopened, 'good', 'available again')
+    add(groups.added, 'good', 'added')
+    add(groups.moved, '', 'rescheduled')
+    return out
+}
+
+// Compares with the state saved by the previous run and returns the changes found now
+function trackChanges(plays, linkedKeys, state, now) {
+    const nowIso = localIso(now)
+    const found = []
+    for (const play of plays) {
+        const before = state.plays[play.key]
+        if (before) {
+            for (const c of diffPlay(before, play, nowIso)) found.push({ t: now.getTime(), title: play.title, url: play.url, ...c })
+        }
+        const perfs = {}
+        for (const p of play.perfs) perfs[p.id] = [p.dt, p.status]
+        state.plays[play.key] = { level: play.stats.level, perfs }
+    }
+    for (const key in state.plays) if (!linkedKeys.has(key)) delete state.plays[key]
+    state.log = found.concat(state.log).filter(c => c.t >= now.getTime() - CHANGES_KEEP_DAYS * 86400000)
+    state.lastRun = now.getTime()
+    return found
+}
+
+function notify(title, lines) {
+    if (process.platform !== 'win32') return
+    // Text comes from web pages, so it goes through the environment and never into the script
+    const script = `
+        [void][Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+        $xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)
+        $text = $xml.GetElementsByTagName('text')
+        [void]$text.Item(0).AppendChild($xml.CreateTextNode($env:TOAST_TITLE))
+        [void]$text.Item(1).AppendChild($xml.CreateTextNode($env:TOAST_BODY))
+        $xml.DocumentElement.SetAttribute('activationType', 'protocol')
+        $xml.DocumentElement.SetAttribute('launch', $env:TOAST_LINK)
+        $app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe'
+        [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($app).Show([Windows.UI.Notifications.ToastNotification]::new($xml))`
+    const res = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], {
+        env: { ...process.env, TOAST_TITLE: title, TOAST_BODY: lines.join('\n'), TOAST_LINK: pathToFileURL(path.resolve(OUTPUT_HTML)).href },
+        windowsHide: true, timeout: 20000, encoding: 'utf-8'
+    })
+    if (res.error || res.status !== 0) console.log('Could not show the notification')
 }
 
 // --- REPORT TEMPLATE ---
@@ -405,10 +532,44 @@ table.perfs .bar { width: 110px; margin: 0; }
 .errors div { margin-bottom: 8px; }
 .errors small { display: block; color: var(--muted); }
 .empty { padding: 30px; text-align: center; color: var(--muted); }
+.controls .export { margin-left: auto; display: flex; gap: 12px; align-items: center; }
+.controls .export label { white-space: nowrap; }
+.controls .export input { flex: none; }
+.controls button { background: var(--accent); color: #0d2421; border: 0; border-radius: 6px; padding: 8px 14px; font: inherit; font-weight: 650; cursor: pointer; }
+.controls button:hover { filter: brightness(1.1); }
+.changes { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 16px; margin-bottom: 14px; }
+.changes h2 { margin: 0 0 6px; font-size: 14px; }
+.changes h2 span { font-weight: 400; color: var(--muted); font-size: 12.5px; margin-left: 6px; }
+.changes ul { margin: 0; padding: 0; list-style: none; }
+.changes li { padding: 3px 0; font-size: 13px; }
+.changes li a { color: var(--text); font-weight: 650; text-decoration: none; }
+.changes li a:hover { color: var(--accent); }
+.changes summary { cursor: pointer; color: var(--muted); font-size: 12.5px; margin-top: 8px; }
+.changes .when { color: var(--muted); font-size: 12px; margin: 8px 0 2px; }
+@page { size: A4 landscape; margin: 10mm; }
+@media print {
+    :root { --bg: #fff; --panel: #fff; --panel2: #fff; --line: #d5d8dc; --text: #15181b; --muted: #59606a; --accent: #15181b; --gone: #7d3236; --grey: #a4a9b1; }
+    * { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+    body { padding: 0; font-size: 11px; }
+    .controls, .chip:not(.on), .changes details { display: none; }
+    .wrap { overflow: visible; border: 0; }
+    table { min-width: 0; }
+    th, td { padding: 6px 8px; }
+    .title { font-size: 13px; } .big { font-size: 13px; }
+    .bar { background: #dfe2e6; width: 100px; }
+    .strip { max-width: 250px; } .cell { width: 9px; height: 12px; }
+    .down { color: #b3261e; } .up { color: #1f7a35; }
+    tr.play, table.perfs tr, .plist, .changes li { break-inside: avoid; }
+    tr.play.open { break-after: avoid; }
+    tr.detail > td { background: #fff; }
+    .dgrid { display: block; } .dgrid > div.prices { margin-top: 10px; max-width: 360px; }
+    .errors { background: #fff; } .errors h2, .errors a { color: #b3261e; }
+}
 </style>
 </head>
 <body>
 <header><h1>Theatre availability</h1><span class="stamp" id="stamp"></span></header>
+<div id="changes"></div>
 <div class="summary" id="summary"></div>
 <div class="controls">
     <input id="q" type="search" placeholder="Filter by title or venue…">
@@ -422,6 +583,7 @@ table.perfs .bar { width: 110px; margin: 0; }
         <option value="title">Title</option>
     </select></label>
     <label>Site <select id="site"><option value="">All</option></select></label>
+    <span class="export"><label><input type="checkbox" id="pdfall"> include every date</label><button id="pdf" type="button">Export PDF</button></span>
 </div>
 <div class="wrap"><table>
     <thead><tr><th>Play</th><th>Urgency</th><th>Seats left</th><th>Dates</th><th>Period</th><th>Prices</th></tr></thead>
@@ -446,7 +608,7 @@ const REPORT_TAIL = String.raw`;
     var RANK = { now: 0, soon: 1, relaxed: 2, soldout: 3, none: 4 };
     var DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
     var MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-    var state = { q: '', sort: 'urgency', site: '', level: '', open: {} };
+    var state = { q: '', sort: 'urgency', site: '', level: '', open: {}, openAll: false };
 
     function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
     function parse(dt) { var p = dt.split(/[-T:]/).map(Number); return new Date(p[0], p[1] - 1, p[2], p[3] || 0, p[4] || 0); }
@@ -469,6 +631,14 @@ const REPORT_TAIL = String.raw`;
         var per = t.days >= 1 ? Math.round(t.days) + 'd' : Math.max(1, Math.round(t.days * 24)) + 'h';
         if (t.delta === 0) return '<span class="note">no change in ' + per + '</span>';
         return '<span class="' + (t.delta < 0 ? 'down' : 'up') + '">' + (t.delta < 0 ? '▼ ' : '▲ ') + fmtNum(Math.abs(t.delta)) + '</span> <span class="note">in ' + per + '</span>';
+    }
+    function isOpen(p) { return state.openAll || state.open[p.key]; }
+    function forecastHtml(s) {
+        if (!s.forecast) return '';
+        var f = s.forecast, h = '';
+        if (f.sellOutIn) h += '<div class="sub down">sells out in ~' + f.sellOutIn + (f.sellOutIn === 1 ? ' day' : ' days') + '</div>';
+        if (f.filling) h += '<div class="sub">' + f.filling + ' of ' + s.nBookable + ' dates filling up</div>';
+        return h;
     }
     function speed(p) { var t = p.stats.trend; return t && t.days > 0 ? -t.delta / t.days : 0; }
 
@@ -497,15 +667,15 @@ const REPORT_TAIL = String.raw`;
             ? '<div class="nowrap">' + fmtDate(s.nextBookable) + ' → ' + fmtDate(s.lastBookable) + '</div><div class="sub">' + (s.daysLeft <= 0 ? 'ends today' : 'last seats in ' + s.daysLeft + ' days') + '</div>'
             : (s.lastDate ? '<div class="nowrap note">until ' + fmtDate(s.lastDate) + '</div>' : '<span class="note">—</span>');
 
-        h += '<tr class="play' + (state.open[p.key] ? ' open' : '') + '" data-key="' + esc(p.key) + '">';
+        h += '<tr class="play' + (isOpen(p) ? ' open' : '') + '" data-key="' + esc(p.key) + '">';
         h += '<td><a class="title" href="' + esc(p.url) + '" target="_blank" rel="noopener">' + esc(p.title) + '</a><div class="sub"><span class="src">' + esc(p.siteLabel) + '</span>' + esc(p.venue) + '</div></td>';
         h += '<td><span class="pill ' + s.level + '">' + LEVELS[s.level] + '</span><div class="sub">' + esc(s.reason) + '</div></td>';
-        h += '<td>' + seats + '<div class="bar" title="' + (s.soldPct == null ? 'unknown' : s.soldPct + '% of all seats gone') + '"><i style="width:' + (s.soldPct || 0) + '%;background:' + barColor + '"></i></div><div class="sub">' + (s.soldPct == null ? '' : '<span class="num">' + s.soldPct + '%</span> gone ') + trendHtml(s.trend) + '</div></td>';
+        h += '<td>' + seats + '<div class="bar" title="' + (s.soldPct == null ? 'unknown' : s.soldPct + '% of all seats gone') + '"><i style="width:' + (s.soldPct || 0) + '%;background:' + barColor + '"></i></div><div class="sub">' + (s.soldPct == null ? '' : '<span class="num">' + s.soldPct + '%</span> gone ') + trendHtml(s.trend) + '</div>' + forecastHtml(s) + '</td>';
         h += '<td><div class="note">' + counts.join(' · ') + '</div><div class="strip">' + strip + '</div></td>';
         h += '<td>' + period + '</td>';
         h += '<td class="nowrap">' + (esc(p.priceRange) || '<span class="note">—</span>') + '</td>';
         h += '</tr>';
-        if (state.open[p.key]) h += detailHtml(p);
+        if (isOpen(p)) h += detailHtml(p);
         return h;
     }
 
@@ -515,7 +685,7 @@ const REPORT_TAIL = String.raw`;
             var delta = f.delta ? '<span class="' + (f.delta < 0 ? 'down' : 'up') + ' num">' + (f.delta < 0 ? '▼ ' : '▲ ') + Math.abs(f.delta) + '</span>' : '';
             return '<tr><td class="nowrap">' + fmtDate(f.dt, true) + '</td><td class="num">' + f.dt.slice(11) + '</td>' +
                 '<td><div class="bar"><i style="width:' + gone + '%;background:' + color(f) + '"></i></div></td>' +
-                '<td class="num nowrap">' + perfLabel(f) + '</td><td class="nowrap">' + delta + '</td><td class="note">' + esc(f.note) + '</td></tr>';
+                '<td class="num nowrap">' + perfLabel(f) + '</td><td class="nowrap">' + delta + (f.fullBy ? ' <span class="note">full ~' + fmtDate(f.fullBy) + '</span>' : '') + '</td><td class="note">' + esc(f.note) + '</td></tr>';
         }).join('');
         var prices = p.priceLists.map(function (l, i) {
             return '<div class="plist">' + (p.priceLists.length > 1 ? '<div class="pname">' + esc(l.name || 'Price list ' + (i + 1)) + '</div>' : '') +
@@ -558,6 +728,35 @@ const REPORT_TAIL = String.raw`;
         var tr = e.target.closest('tr.play'); if (!tr) return;
         state.open[tr.dataset.key] = !state.open[tr.dataset.key]; render();
     });
+    document.getElementById('pdf').addEventListener('click', function () {
+        var title = document.title;
+        state.openAll = document.getElementById('pdfall').checked;
+        document.title = 'Theatre availability ' + DATA.day; // becomes the suggested file name
+        render();
+        window.addEventListener('afterprint', function () { state.openAll = false; document.title = title; render(); }, { once: true });
+        window.print();
+    });
+
+    function changeList(list) {
+        return '<ul>' + list.map(function (c) {
+            var cls = c.tone === 'bad' ? 'down' : c.tone === 'good' ? 'up' : '';
+            return '<li><a href="' + esc(c.url) + '" target="_blank" rel="noopener">' + esc(c.title) + '</a> <span class="' + cls + '">' + esc(c.text) + '</span></li>';
+        }).join('') + '</ul>';
+    }
+    if (DATA.previousRun) {
+        var fresh = DATA.changes.filter(function (c) { return c.t === DATA.run; });
+        var older = DATA.changes.filter(function (c) { return c.t !== DATA.run; });
+        var stamp = function (t) { return new Date(t).toLocaleString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }); };
+        var html = '<h2>What changed<span>since ' + stamp(DATA.previousRun) + '</span></h2>' + (fresh.length ? changeList(fresh) : '<div class="note">Nothing.</div>');
+        if (older.length) {
+            var times = older.map(function (c) { return c.t; }).filter(function (t, i, a) { return a.indexOf(t) === i; });
+            html += '<details><summary>Earlier changes, last 7 days (' + older.length + ')</summary>' + times.map(function (t) {
+                return '<div class="when">' + stamp(t) + '</div>' + changeList(older.filter(function (c) { return c.t === t; }));
+            }).join('') + '</details>';
+        }
+        document.getElementById('changes').innerHTML = '<div class="changes">' + html + '</div>';
+    }
+
     if (DATA.errors.length) {
         document.getElementById('errors').innerHTML = '<div class="errors"><h2>Failed links (' + DATA.errors.length + ')</h2>' + DATA.errors.map(function (x) {
             return '<div><a href="' + esc(x.url) + '" target="_blank" rel="noopener">' + esc(x.url) + '</a><small>' + esc(x.msg) + '</small></div>';
@@ -582,6 +781,9 @@ const REPORT_TAIL = String.raw`;
     const links = [...new Set(fs.readFileSync(IN_FILE, 'utf-8').split(/\r?\n/).map(l => l.trim()).filter(l => /^https?:\/\//i.test(l)))]
     const history = readJson(HISTORY_FILE, {})
     const now = new Date()
+    const state = Object.assign({ plays: {}, log: [], lastRun: null }, readJson(STATE_FILE, {}))
+    const previousRun = state.lastRun
+    const linkedKeys = new Set()
     const plays = []
     const errors = []
     let fetched = 0
@@ -592,6 +794,7 @@ const REPORT_TAIL = String.raw`;
             errors.push({ url, msg: 'Unsupported site (only more.com and ticketservices.gr links work)' })
             continue
         }
+        linkedKeys.add(info.key)
         const cachePath = path.join(CACHE_DIR, info.key + '.json')
         let play = null
 
@@ -629,9 +832,25 @@ const REPORT_TAIL = String.raw`;
 
     fs.writeFileSync(HISTORY_FILE, JSON.stringify(history), 'utf-8')
 
-    const data = { generated: now.toLocaleString('en-GB', { hour12: false }), plays, errors }
+    const changes = trackChanges(plays, linkedKeys, state, now)
+    fs.writeFileSync(STATE_FILE, JSON.stringify(state), 'utf-8')
+
+    const data = {
+        generated: now.toLocaleString('en-GB', { hour12: false }), day: localIso(now).slice(0, 10),
+        run: now.getTime(), previousRun, changes: state.log, plays, errors
+    }
     const json = JSON.stringify(data).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')
     fs.writeFileSync(OUTPUT_HTML, REPORT_HEAD + json + REPORT_TAIL, 'utf-8')
 
     console.log(`\n${plays.length} plays written to ${OUTPUT_HTML} (${fetched} fetched, ${links.length - fetched - errors.filter(e => /Unsupported/.test(e.msg)).length} from cache), ${errors.length} failed.`)
+    changes.forEach(c => console.log(`* ${c.title}: ${c.text}`))
+
+    if (NOTIFY) {
+        if (links.length && !plays.length) notify('Theatre check failed', ['None of the links could be loaded'])
+        else if (changes.length) {
+            const lines = changes.slice(0, 3).map(c => `${c.title}: ${c.text}`)
+            if (changes.length > 3) lines.push(`+${changes.length - 3} more`)
+            notify(`Theatre: ${changes.length} ${changes.length === 1 ? 'change' : 'changes'}`, lines)
+        }
+    }
 })()
